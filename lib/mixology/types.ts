@@ -838,6 +838,18 @@ export type MixSession = {
      */
     historyLimit?: number;
     /**
+     * 前情档案：由历史对话逐轮总结生成，覆盖到生成时的全部轮次。
+     * 每轮作为常驻 system 段注入，放在历史之前——即使 historyLimit 裁掉早期轮次，
+     * 档案里的关键剧情/情感/关系也不会被遗忘。为一局独享，随存档走。
+     */
+    historyDigest?: string;
+    /** 档案生成时覆盖到第几轮；后来又攒了新轮次时界面据此提示"档案已过时" */
+    historyDigestRounds?: number;
+    /** 档案生成时间（毫秒） */
+    historyDigestAt?: number;
+    /** 是否在上下文里启用这份档案（默认启用；可临时关掉对比效果） */
+    historyDigestEnabled?: boolean;
+    /**
      * 背景观感微调（对局页右上角亮度按钮）：mask = 蒙版亮度 -40~100（0 为默认
      * 三段蒙版原样，负值在蒙版外再压一层匀黑更暗，100 为完全无蒙版）；
      * blur = 封面模糊 0~20px。按局保存——不同封面的明暗各不相同，各局各调。

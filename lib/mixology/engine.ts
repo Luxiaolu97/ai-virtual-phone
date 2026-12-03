@@ -177,6 +177,15 @@ function buildMixMessages(
     const messages: LLMMessage[] = [
         { role: "system", content: assembled.system, _debugMeta: { marker: "mixology_system" } },
     ];
+    // 前情档案：常驻段，放在历史之前。哪怕 historyLimit 裁掉早期轮次，开头剧情也不丢。
+    // 默认启用（historyDigestEnabled 未设即视为开）。
+    if (session.historyDigest?.trim() && session.historyDigestEnabled !== false) {
+        messages.push({
+            role: "system",
+            content: `下面是本局此前对话整理出的前情档案，务必作为既成事实遵守，不要与其矛盾、不要重复叙述其中内容：\n\n${session.historyDigest.trim()}`,
+            _debugMeta: { marker: "mixology_history_digest" },
+        });
+    }
     const turns = limitMixTurns(session.turns, session.historyLimit);
     let lastAssistantIdx = -1;
     for (let i = turns.length - 1; i >= 0; i -= 1) {

@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronLeft, Copy, History, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sun, WandSparkles, X } from "lucide-react";
 import { continueMix, editMixTurn, generateMixReply, canReplayMixFrom, MIX_STORE_SNAPSHOT_TURNS, mixTurnRawText, recordMixPanelStore, refreshMixOpening, regenerateMixTail, rerollMixReply, rerunMixFilters, runMixEditSync, runMixSessionEnd, truncateMixAfterTurn } from "@/lib/mixology/engine";
+import { generateHistoryDigest, type DigestProgress } from "@/lib/mixology/history-digest";
 import { findMixConnector, getMixMaterial, getMixSession, isMixBuiltinId, listMixPickables, MIX_CABINET_UPDATED_EVENT, resolveMixRecipeMaterials, saveMixMaterial, saveMixSession } from "@/lib/mixology/storage";
 import { applyMixMacros, MIX_DEFAULT_USER_NAME } from "@/lib/mixology/assembler";
 import { buildMixConditionContext, pickActiveMixMaterials } from "@/lib/mixology/state";
@@ -1027,6 +1028,73 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
     const canReroll = !busy && lastTurn?.role === "assistant" && session.turns.length > 1;
 
     /** 背景观感微调：蒙版提亮（0=原样，100=无蒙版）与封面模糊，按局保存 */
+    // ── 前情档案 ──
+    const [digestOpen, setDigestOpen] = useState(false);
+    const [digestBusy, setDigestBusy] = useState(false);
+    const [digestProgress, setDigestProgress] = useState<DigestProgress | null>(null);
+    const digestAbortRef = useRef<AbortController | null>(null);
+    const digestTurns = session.turns.filter((t) => t.role === "assistant").length;
+    const digestStale = Boolean(session.historyDigestRounds && digestTurns > session.historyDigestRounds);
+
+    const handleGenerateDigest = useCallback(async () => {
+        if (!session || digestBusy) return;
+        const controller = new AbortController();
+        digestAbortRef.current = controller;
+        setDigestBusy(true);
+        setDigestProgress({ stage: "rounds", current: 0, total: 1, label: "准备中…" });
+        try {
+            const result = await generateHistoryDigest(session, {
+                signal: controller.signal,
+                onProgress: (p) => setDigestProgress(p),
+            });
+            const updated: MixSession = {
+                ...getMixSession(sessionId) ?? session,
+                historyDigest: result.text,
+                historyDigestRounds: result.rounds,
+                historyDigestAt: result.generatedAt,
+                historyDigestEnabled: true,
+            };
+            saveMixSession(updated);
+            setSession(updated);
+            onToast(`前情档案已生成（覆盖 ${result.rounds} 轮），已自动注入后续对话。`);
+        } catch (error) {
+            if (!(error instanceof DOMException && error.name === "AbortError")) {
+                onToast(error instanceof Error ? `生成失败：${error.message}` : "生成失败");
+            }
+        } finally {
+            digestAbortRef.current = null;
+            setDigestBusy(false);
+            setDigestProgress(null);
+        }
+    }, [session, sessionId, digestBusy, onToast]);
+
+    const handleToggleDigest = useCallback(() => {
+        if (!session?.historyDigest) return;
+        const updated: MixSession = { ...session, historyDigestEnabled: session.historyDigestEnabled === false };
+        saveMixSession(updated);
+        setSession(updated);
+    }, [session]);
+
+    const handleClearDigest = useCallback(() => {
+        if (!session) return;
+        const updated: MixSession = { ...session };
+        delete updated.historyDigest;
+        delete updated.historyDigestRounds;
+        delete updated.historyDigestAt;
+        delete updated.historyDigestEnabled;
+        saveMixSession(updated);
+        setSession(updated);
+        onToast("前情档案已移除。");
+    }, [session, onToast]);
+
+    const handleCopyDigest = useCallback(() => {
+        if (!session?.historyDigest) return;
+        navigator.clipboard?.writeText(session.historyDigest).then(
+            () => onToast("档案已复制"),
+            () => onToast("复制失败"),
+        );
+    }, [session, onToast]);
+
     const [bgTuneOpen, setBgTuneOpen] = useState(false);
     const bgTune = session.bgTune ?? { mask: 0, blur: 0 };
     const setBgTune = (next: { mask: number; blur: number }) => {
@@ -1063,6 +1131,16 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                         {layout.icon || "◈"}
                     </button>
                 ))}
+                <button
+                    type="button"
+                    className="mix-icon-btn"
+                    data-on={session.historyDigest ? "true" : undefined}
+                    onClick={() => setDigestOpen((v) => !v)}
+                    aria-label="前情档案"
+                    title={session.historyDigest ? "前情档案（已注入）" : "前情档案"}
+                >
+                    <History size={19} />
+                </button>
                 <button type="button" className="mix-icon-btn" onClick={() => setBgTuneOpen((v) => !v)} aria-label="背景观感" title="背景观感">
                     <Sun size={19} />
                 </button>
@@ -1097,6 +1175,54 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                             />
                         </label>
                         <button type="button" className="mix-bgtune-reset" onClick={() => setBgTune({ mask: 0, blur: 0 })}>恢复默认</button>
+                    </div>
+                </>
+            ) : null}
+            {digestOpen ? (
+                <>
+                    <div className="mix-bgtune-mask" onClick={() => { if (!digestBusy) setDigestOpen(false); }} />
+                    <div className="mix-digest-panel">
+                        <div className="mix-digest-head">
+                            <b>前情档案</b>
+                            <button type="button" className="mix-icon-btn" disabled={digestBusy} onClick={() => setDigestOpen(false)} aria-label="关闭"><X size={17} /></button>
+                        </div>
+                        <p className="mix-digest-desc">
+                            把本局从第一轮到现在的对话，逐轮总结并合并成一份「前情档案」，自动注入后续每一轮，防止长篇剧情开头被遗忘。总结只依据已发生的对话，不编造。
+                        </p>
+
+                        {session.historyDigest ? (
+                            <>
+                                <div className="mix-digest-meta">
+                                    <span>已覆盖 {session.historyDigestRounds ?? "?"} 轮 · {session.historyDigestAt ? new Date(session.historyDigestAt).toLocaleString("zh-CN") : ""}</span>
+                                    {digestStale ? <span className="mix-digest-stale">已过去 {digestTurns - (session.historyDigestRounds ?? 0)} 轮，建议重新生成</span> : null}
+                                </div>
+                                <textarea className="mix-digest-view" readOnly value={session.historyDigest} />
+                                <div className="mix-digest-ops">
+                                    <button type="button" className="mix-dock-chip" data-on={session.historyDigestEnabled !== false ? "true" : undefined} onClick={handleToggleDigest}>
+                                        {session.historyDigestEnabled !== false ? "注入中·点击停用" : "已停用·点击启用"}
+                                    </button>
+                                    <button type="button" className="mix-dock-chip" onClick={handleCopyDigest}>复制</button>
+                                    <button type="button" className="mix-dock-chip" disabled={digestBusy} onClick={handleGenerateDigest}>重新生成</button>
+                                    <button type="button" className="mix-dock-chip" onClick={handleClearDigest}>移除</button>
+                                </div>
+                            </>
+                        ) : (
+                            <div className="mix-digest-empty">还没有档案。当前共 {digestTurns} 轮，点下面按钮开始生成。</div>
+                        )}
+
+                        {digestBusy && digestProgress ? (
+                            <div className="mix-digest-progress">
+                                <div className="mix-digest-bar"><i style={{ width: `${digestProgress.total > 0 ? Math.round((digestProgress.current / digestProgress.total) * 100) : 0}%` }} /></div>
+                                <span>{digestProgress.label}</span>
+                                <button type="button" className="mix-dock-chip" onClick={() => digestAbortRef.current?.abort()}>取消</button>
+                            </div>
+                        ) : null}
+
+                        {!session.historyDigest && !digestBusy ? (
+                            <button type="button" className="mix-digest-gen" disabled={digestTurns < 1} onClick={handleGenerateDigest}>
+                                生成前情档案（约 {digestTurns} 轮）
+                            </button>
+                        ) : null}
                     </div>
                 </>
             ) : null}
