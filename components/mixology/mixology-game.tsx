@@ -5,9 +5,11 @@
 // 装饰材料的 CSS 以 <style> 注入本画面容器（认 .mix-* 官方语义类）。
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, Copy, History, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sun, WandSparkles, X } from "lucide-react";
+import { ChevronLeft, Copy, Download, History, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sun, WandSparkles, X } from "lucide-react";
 import { continueMix, editMixTurn, generateMixReply, canReplayMixFrom, MIX_STORE_SNAPSHOT_TURNS, mixTurnRawText, recordMixPanelStore, refreshMixOpening, regenerateMixTail, rerollMixReply, rerunMixFilters, runMixEditSync, runMixSessionEnd, truncateMixAfterTurn } from "@/lib/mixology/engine";
 import { generateHistoryDigest, type DigestProgress } from "@/lib/mixology/history-digest";
+import { buildSessionMarkdown, sessionExportFileName } from "@/lib/mixology/session-export";
+import { downloadFile } from "@/lib/download-utils";
 import { findMixConnector, getMixMaterial, getMixSession, isMixBuiltinId, listMixPickables, MIX_CABINET_UPDATED_EVENT, resolveMixRecipeMaterials, saveMixMaterial, saveMixSession } from "@/lib/mixology/storage";
 import { applyMixMacros, MIX_DEFAULT_USER_NAME } from "@/lib/mixology/assembler";
 import { buildMixConditionContext, pickActiveMixMaterials } from "@/lib/mixology/state";
@@ -1087,6 +1089,26 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         onToast("前情档案已移除。");
     }, [session, onToast]);
 
+    /** 导出整局剧情为 Markdown：时间 + 玩家发言 + 角色正文 + 状态栏 + 小剧场 */
+    const handleExportSession = useCallback(() => {
+        if (!session || !session.turns.length) {
+            onToast("本局还没有可导出的对话");
+            return;
+        }
+        try {
+            const fresh = getMixSession(sessionId) ?? session;
+            const now = new Date();
+            const md = buildSessionMarkdown(fresh, now);
+            const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+            void downloadFile(blob, sessionExportFileName(fresh, now)).then(
+                () => onToast(`已导出 ${fresh.turns.length} 条消息`),
+                (err) => onToast(err instanceof Error ? `导出失败：${err.message}` : "导出失败"),
+            );
+        } catch (err) {
+            onToast(err instanceof Error ? `导出失败：${err.message}` : "导出失败");
+        }
+    }, [session, sessionId, onToast]);
+
     const handleCopyDigest = useCallback(() => {
         if (!session?.historyDigest) return;
         navigator.clipboard?.writeText(session.historyDigest).then(
@@ -1140,6 +1162,9 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                     title={session.historyDigest ? "前情档案（已注入）" : "前情档案"}
                 >
                     <History size={19} />
+                </button>
+                <button type="button" className="mix-icon-btn" onClick={handleExportSession} aria-label="导出剧情" title="导出剧情（Markdown）">
+                    <Download size={19} />
                 </button>
                 <button type="button" className="mix-icon-btn" onClick={() => setBgTuneOpen((v) => !v)} aria-label="背景观感" title="背景观感">
                     <Sun size={19} />
