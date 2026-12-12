@@ -1,7 +1,7 @@
 "use client";
 
-import { Component, useState, useEffect, useCallback, type CSSProperties, type ReactNode } from "react";
-import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, Download, type LucideIcon } from "lucide-react";
+import { Component, useState, useEffect, useCallback, useRef, useMemo, type CSSProperties, type ReactNode, type ChangeEvent } from "react";
+import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, Download, Upload, type LucideIcon } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { MemoryTimeline } from "./memory-timeline";
 import { Toggle } from "@/components/ui/form";
@@ -23,6 +23,7 @@ import {
 } from "@/lib/memory-storage";
 import { hydrateChatStorage } from "@/lib/chat-storage";
 import { downloadFile } from "@/lib/download-utils";
+import { parseMemoryImport, importedCreatedAt, type MemoryImportResult, type ImportedMemoryType } from "@/lib/memory-import";
 import { loadNativeTimeline, type NativeTimelineEntry } from "@/lib/short-term-assembler";
 import { runSummarizationPipeline } from "@/lib/memory-summarizer";
 import { runCoreMemoryPipeline } from "@/lib/core-memory-builder";
@@ -266,6 +267,12 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
     const [exportingArchive, setExportingArchive] = useState(false);
     const [summarizeRangeOpen, setSummarizeRangeOpen] = useState(false);
     const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+    // ── 记忆一键导入 ──
+    const [importOpen, setImportOpen] = useState(false);
+    const [importText, setImportText] = useState("");
+    const [importType, setImportType] = useState<ImportedMemoryType>("long_term");
+    const [importing, setImporting] = useState(false);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
 
     const disabledSourceCount = MEMORY_SOURCE_OPTIONS
         .filter(source => (config.shortTermAllowedSources ?? {})[source.key] === false).length;
@@ -423,6 +430,83 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
             showNotice(`导出失败：${err instanceof Error ? err.message : String(err)}`);
         } finally {
             setExportingArchive(false);
+        }
+    };
+
+    // ── 记忆一键导入 ──
+    const parsedImport: MemoryImportResult = useMemo(() => parseMemoryImport(importText), [importText]);
+    const importFormatLabel = parsedImport.format === "archive" ? "记忆归档"
+        : parsedImport.format === "rounds" ? "按轮次/卷总结"
+        : parsedImport.format === "paragraphs" ? "普通段落" : "未识别";
+
+    const openImport = () => {
+        setImportText("");
+        setImportType("long_term");
+        setImportOpen(true);
+    };
+
+    /** 读用户选的文件（.md/.txt）填进文本框 */
+    const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        event.target.value = ""; // 允许重复选同一个文件
+        if (!file) return;
+        try {
+            const text = await file.text();
+            setImportText(text);
+            showNotice(`已读取「${file.name}」，共 ${text.length} 字`);
+        } catch (err) {
+            showNotice("读取文件失败：" + String(err));
+        }
+    };
+
+    /** 把解析出的条目批量写入当前角色 */
+    const handleConfirmImport = async () => {
+        if (!selectedCharId || importing) return;
+        const entries = parsedImport.entries;
+        if (!entries.length) return;
+        setImporting(true);
+        try {
+            const now = new Date();
+            let coreCount = 0;
+            let longCount = 0;
+            for (const item of entries) {
+                // 归档格式带类型标签时尊重原类型；否则用用户在弹窗里选的目标类型
+                const type = parsedImport.hasTypeLabels && item.type ? item.type : importType;
+                const ts = importedCreatedAt(item, now);
+                const entry: MemoryEntry = {
+                    id: `mem_lt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                    characterId: selectedCharId,
+                    sourceApp: "chat",
+                    type,
+                    content: item.content,
+                    importance: type === "core" ? 0.95 : 0.8,
+                    createdAt: ts,
+                    updatedAt: now.toISOString(),
+                    metadata: {
+                        origin: "user_import",
+                        ...(item.label ? { importLabel: item.label } : {}),
+                        importBatch: now.toISOString(),
+                    },
+                };
+                await saveMemoryEntry(entry);
+                if (type === "core") coreCount += 1;
+                else longCount += 1;
+            }
+            setImportOpen(false);
+            setImportText("");
+            loadCharacterList();
+            // 刷新当前列表
+            const [core, longTerm] = await Promise.all([
+                loadMemoryEntriesByType(selectedCharId, "core"),
+                loadMemoryEntriesByType(selectedCharId, "long_term"),
+            ]);
+            setCoreEntries(core);
+            setLongTermEntries(longTerm);
+            showNotice(`导入完成：${coreCount} 条核心 + ${longCount} 条长期记忆`);
+        } catch (err) {
+            showNotice("导入失败：" + String(err));
+        } finally {
+            setImporting(false);
         }
     };
 
@@ -776,6 +860,21 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                             {exportingArchive ? "导出中…" : "导出"}
                         </button>
                     </div>
+                    <div className="g-card" style={{ padding: "10px 12px", display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                        <div className="menu-label-group" style={{ flex: 1, minWidth: 0 }}>
+                            <span className="menu-label">一键导入记忆</span>
+                            <span className="menu-desc">从按轮次总结的剧情记忆文件批量导入，自动切分、去重</span>
+                        </div>
+                        <button
+                            type="button"
+                            className="ui-btn ui-btn-outline py-1 px-3 ts-12"
+                            onClick={openImport}
+                            style={{ flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
+                        >
+                            <Upload size={14} />
+                            导入
+                        </button>
+                    </div>
                     <MemoryDetailBoundary>
                     {loading ? (
                         <p className="text-center ts-14 mt-10 text-secondary">
@@ -886,6 +985,108 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         </div>
                     );
                 })()}
+
+                {/* 一键导入记忆 */}
+                {importOpen && (
+                    <div className="modal-overlay modal-overlay-bottom" data-ui="modal" onClick={() => importing ? undefined : setImportOpen(false)}>
+                        <div className="modal-sheet mem-import-sheet" data-ui="modal-sheet" onClick={event => event.stopPropagation()}>
+                            <div className="modal-header" data-ui="modal-header">
+                                <button
+                                    className="modal-header-btn modal-header-btn-muted"
+                                    onClick={() => setImportOpen(false)}
+                                    disabled={importing}
+                                >
+                                    <X size={18} />
+                                </button>
+                                <h3 className="modal-title">一键导入记忆 · {selectedChar?.name || "角色"}</h3>
+                                <span style={{ width: 28 }} />
+                            </div>
+                            <div className="modal-body mem-import-body" data-ui="modal-body">
+                                <p className="ts-12 text-secondary" style={{ margin: "0 0 10px", lineHeight: 1.6 }}>
+                                    支持按轮次/卷总结的剧情记忆、本 App 导出的记忆归档，或直接粘贴文本。自动切分成一条条记忆、跳过重复内容。
+                                </p>
+                                <input
+                                    ref={fileInputRef}
+                                    type="file"
+                                    accept=".md,.txt,.markdown,text/markdown,text/plain"
+                                    onChange={(e) => void handleImportFile(e)}
+                                    style={{ display: "none" }}
+                                />
+                                <button
+                                    type="button"
+                                    className="ui-btn ui-btn-outline w-full ts-13"
+                                    onClick={() => fileInputRef.current?.click()}
+                                    disabled={importing}
+                                    style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, marginBottom: 10 }}
+                                >
+                                    <Upload size={15} />
+                                    选择记忆文件（.md / .txt）
+                                </button>
+                                <textarea
+                                    className="ui-textarea mem-import-textarea"
+                                    value={importText}
+                                    placeholder="也可以直接把剧情记忆文本粘贴到这里…"
+                                    disabled={importing}
+                                    onChange={(e) => setImportText(e.target.value)}
+                                />
+
+                                {/* 解析预览 */}
+                                <div className="mem-import-preview">
+                                    <div className="mem-import-summary">
+                                        <span>识别格式：<b>{importFormatLabel}</b></span>
+                                        <span>可导入：<b>{parsedImport.entries.length} 条</b></span>
+                                        {parsedImport.skipped > 0 ? <span>已跳过：{parsedImport.skipped} 条</span> : null}
+                                    </div>
+                                    {parsedImport.hasTypeLabels ? (
+                                        <p className="ts-11 text-secondary" style={{ margin: "6px 0" }}>
+                                            检测到记忆归档的类型标签，将按原类型（核心/长期）还原，忽略下方选项。
+                                        </p>
+                                    ) : (
+                                        <div className="mem-import-type-row">
+                                            <span className="ts-12">导入为：</span>
+                                            <button
+                                                type="button"
+                                                className={`ui-btn ts-12 ${importType === "long_term" ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                                onClick={() => setImportType("long_term")}
+                                                disabled={importing}
+                                            >长期记忆</button>
+                                            <button
+                                                type="button"
+                                                className={`ui-btn ts-12 ${importType === "core" ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                                onClick={() => setImportType("core")}
+                                                disabled={importing}
+                                            >核心记忆</button>
+                                        </div>
+                                    )}
+                                    {parsedImport.entries.length > 0 ? (
+                                        <div className="mem-import-list">
+                                            {parsedImport.entries.slice(0, 3).map((item, idx) => (
+                                                <div className="mem-import-item" key={idx}>
+                                                    <span className="mem-import-item-idx">{idx + 1}</span>
+                                                    <span className="mem-import-item-text">
+                                                        {item.label ? <b>{item.label}</b> : null}
+                                                        {item.content.slice(0, 70)}{item.content.length > 70 ? "…" : ""}
+                                                    </span>
+                                                </div>
+                                            ))}
+                                            {parsedImport.entries.length > 3 ? (
+                                                <div className="mem-import-more">…还有 {parsedImport.entries.length - 3} 条</div>
+                                            ) : null}
+                                        </div>
+                                    ) : null}
+                                </div>
+
+                                <button
+                                    className="ui-btn ui-btn-primary mem-import-save-btn"
+                                    onClick={() => void handleConfirmImport()}
+                                    disabled={importing || !parsedImport.entries.length}
+                                >
+                                    {importing ? "导入中…" : `确认导入 ${parsedImport.entries.length} 条`}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
 
                 {/* Confirm delete single entry */}
                 {confirmDeleteEntryId && (
